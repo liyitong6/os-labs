@@ -1,5 +1,7 @@
 # 双重 GDB：本次现场与复现方法
 
+> 归档说明：本文为 B 原始交付包中的历史记录，文中 `lab5_B/scripts/...`、`lab5_B_qemu_checks/...` 等路径对应原始包环境；脚本与夹具已完成使命并从仓库移除，材料现统一位于 `report/materials/B/`。
+
 用户已在 WSL Ubuntu-22.04 / QEMU 7.0.0 完成 B 独立 fixture 的双重 GDB 往返。实际记录、QEMU 源码分析及排查过程见 [GDB_OBSERVATIONS.md](GDB_OBSERVATIONS.md)，8 张截图见 [evidence/README.md](evidence/README.md)。A/C 合并工程仍需联调。
 
 默认生成脚本现在使用原生 GDB 命令，不自动加载 Python helper。在交互提示符处，每次执行一条命令，看到新 `(gdb)` 再执行下一条；空回车可能重复上一条命令。命令文件可以由 GDB 自己逐行读取。

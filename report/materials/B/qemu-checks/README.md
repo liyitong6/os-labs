@@ -1,5 +1,7 @@
 # B 独立 QEMU 运行夹具
 
+> 归档说明：本文为 B 原始交付包中的历史记录，文中 `lab5_B/...`、`~/oslab/...` 等路径对应原始包环境；相关材料现统一位于 `report/materials/B/`（证据在 `../evidence/`，源码分析在 `../GDB_OBSERVATIONS.md`）。
+
 本夹具从你当前的 `~/oslab/lab5_B_work` 读取并编译 B 的真实源码，在独立目录构建 ELF、启动 QEMU。不会修改 Lab5 工程，也不要求先完成 A/C。
 
 用户已提供的前置结果：8 个 B 翻译单元通过真实 RISC-V 编译；主机专项和汇编语义模型通过；Ubuntu 22.04 上 QEMU 版本为 7.0.0，RISC-V GDB 为 16.3.90.20250610-git。

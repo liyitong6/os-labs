@@ -124,6 +124,68 @@ static void *boot_alloc_page(void)
     return page2kva(p);
 }
 
+// page_init - detect physical memory, reserve kernel and page descriptors,
+// then register the remaining free pages with the pmm manager.
+static void
+page_init(void)
+{
+    extern char end[];
+
+    uintptr_t mem_base = get_memory_base();
+    uintptr_t mem_size = get_memory_size();
+    if (mem_base != DRAM_BASE || mem_size == 0 ||
+        mem_base + mem_size < mem_base)
+    {
+        panic("invalid physical memory information");
+    }
+
+    uintptr_t mem_end = mem_base + mem_size;
+    uintptr_t phys_end = DRAM_BASE + KMEMSIZE;
+    if (mem_end > phys_end)
+    {
+        mem_end = phys_end;
+    }
+
+    va_pa_offset = PHYSICAL_MEMORY_OFFSET;
+    npage = PPN(mem_end);
+    if (npage <= nbase)
+    {
+        panic("not enough physical memory");
+    }
+
+    size_t page_count = npage - nbase;
+    pages = (struct Page *)ROUNDUP((uintptr_t)end, PGSIZE);
+    uintptr_t pages_pa = PADDR(pages);
+    uintptr_t free_end = ROUNDDOWN(mem_end, PGSIZE);
+    if (pages_pa >= free_end ||
+        page_count > (free_end - pages_pa) / sizeof(struct Page))
+    {
+        panic("not enough memory for Page descriptors");
+    }
+
+    uintptr_t free_start =
+        ROUNDUP(pages_pa + page_count * sizeof(struct Page), PGSIZE);
+    if (free_start >= free_end)
+    {
+        panic("no free physical pages");
+    }
+
+    for (size_t i = 0; i < page_count; i++)
+    {
+        pages[i].flags = 0;
+        pages[i].property = 0;
+        set_page_ref(&pages[i], 0);
+        SetPageReserved(&pages[i]);
+        list_init(&pages[i].page_link);
+    }
+
+    init_memmap(pa2page(free_start), (free_end - free_start) / PGSIZE);
+
+    cprintf("Physical memory: [0x%016lx, 0x%016lx)\n",
+            (unsigned long)mem_base, (unsigned long)mem_end);
+    cprintf("Free physical pages: %lu\n", (unsigned long)nr_free_pages());
+}
+
 // pmm_init - setup a pmm to manage physical memory, build PDT&PT to setup
 // paging mechanism
 //         - check the correctness of pmm & paging mechanism, print PDT&PT
@@ -233,6 +295,56 @@ static inline void page_remove_pte(pde_t *pgdir, uintptr_t la, pte_t *ptep)
         *ptep = 0;
         tlb_invalidate(pgdir, la);
     }
+}
+
+void
+page_remove(pde_t *pgdir, uintptr_t la)
+{
+    pte_t *ptep = get_pte(pgdir, la, 0);
+    if (ptep != NULL)
+    {
+        page_remove_pte(pgdir, la, ptep);
+    }
+}
+
+int
+page_insert(pde_t *pgdir, struct Page *page, uintptr_t la, uint32_t perm)
+{
+    pde_t *root_entry = &pgdir[PDX1(la)];
+    pde_t old_root_entry = *root_entry;
+    pte_t *ptep = get_pte(pgdir, la, 1);
+    if (ptep == NULL)
+    {
+        // get_pte may have created the first table before its second allocation
+        // failed. It is still empty, so restore the original PDE and free it.
+        if (!(old_root_entry & PTE_V) && (*root_entry & PTE_V))
+        {
+            struct Page *table = pde2page(*root_entry);
+            *root_entry = old_root_entry;
+            tlb_invalidate(pgdir, la);
+            if (page_ref_dec(table) == 0)
+            {
+                free_page(table);
+            }
+        }
+        return -E_NO_MEM;
+    }
+
+    page_ref_inc(page);
+    if (*ptep & PTE_V)
+    {
+        if (pte2page(*ptep) == page)
+        {
+            page_ref_dec(page);
+        }
+        else
+        {
+            page_remove_pte(pgdir, la, ptep);
+        }
+    }
+    *ptep = pte_create(page2ppn(page), perm);
+    tlb_invalidate(pgdir, la);
+    return 0;
 }
 
 void unmap_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
@@ -520,4 +632,52 @@ static int get_pgtable_items(size_t left, size_t right, size_t start,
         return perm;
     }
     return 0;
+}
+
+// print_pgdir - walk the active page table and print valid entries grouped
+// by their permission. Triggered by SYS_pgdir; diagnostic only.
+void
+print_pgdir(void)
+{
+    cprintf("-------------------- BEGIN --------------------\n");
+    size_t left1, right1;
+    for (left1 = 0; left1 < NPDEENTRY;)
+    {
+        pde_t *pde = boot_pgdir_va + left1;
+        if (!(*pde & PTE_V))
+        {
+            left1++;
+            continue;
+        }
+        right1 = left1;
+        pde_t pde1 = *pde;
+        while (right1 < NPDEENTRY && boot_pgdir_va[right1] == pde1)
+        {
+            right1++;
+        }
+        cprintf("PDE(%u) [0x%lx, 0x%lx) addr: 0x%lx, perm: %s\n",
+                right1 - left1, left1 * PDSIZE, right1 * PDSIZE,
+                PTE_ADDR(pde1), perm2str(pde1));
+
+        pte_t *pt = (pte_t *)KADDR(PDE_ADDR(pde1));
+        size_t left2 = 0;
+        while (left2 < NPTEENTRY)
+        {
+            size_t right2;
+            int perm = get_pgtable_items(0, NPTEENTRY, left2, pt,
+                                         &left2, &right2);
+            if (perm == 0)
+            {
+                break;
+            }
+            cprintf("  PTE(%u) [0x%lx, 0x%lx) perm: %s\n",
+                    right2 - left2,
+                    left1 * PDSIZE + left2 * PTSIZE,
+                    left1 * PDSIZE + right2 * PTSIZE,
+                    perm2str(perm));
+            left2 = right2;
+        }
+        left1 = right1;
+    }
+    cprintf("--------------------- END ---------------------\n");
 }
