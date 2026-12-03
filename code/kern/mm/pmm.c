@@ -5,6 +5,8 @@
 #include <memlayout.h>
 #include <mmu.h>
 #include <pmm.h>
+#include <cow.h>
+#include <proc.h>
 #include <sbi.h>
 #include <dtb.h>
 #include <stdio.h>
@@ -287,13 +289,12 @@ static inline void page_remove_pte(pde_t *pgdir, uintptr_t la, pte_t *ptep)
     if (*ptep & PTE_V)
     {
         struct Page *page = pte2page(*ptep);
-        page_ref_dec(page);
-        if (page_ref(page) == 0)
+        *ptep = 0;
+        tlb_invalidate(pgdir, la);
+        if (page_ref_dec(page) == 0)
         {
             free_page(page);
         }
-        *ptep = 0;
-        tlb_invalidate(pgdir, la);
     }
 }
 
@@ -368,72 +369,110 @@ void unmap_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
     } while (start != 0 && start < end);
 }
 
+//lab5 function4 2413646: retain an upper table while any child entry remains
+static bool
+page_table_empty(const pte_t *table, size_t entries)
+{
+    for (size_t i = 0; i < entries; i++)
+    {
+        if (table[i] & PTE_V)
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
+
 void exit_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
 {
     assert(start % PGSIZE == 0 && end % PGSIZE == 0);
     assert(USER_ACCESS(start, end));
 
-    uintptr_t d1start, d0start;
-    int free_pt, free_pd0;
-    pde_t *pd0, *pt, pde1, pde0;
-    d1start = ROUNDDOWN(start, PDSIZE);
-    d0start = ROUNDDOWN(start, PTSIZE);
-    do
+    for (uintptr_t root_va = ROUNDDOWN(start, PDSIZE); root_va < end; root_va += PDSIZE)
     {
-        // level 1 page directory entry
-        pde1 = pgdir[PDX1(d1start)];
-        // if there is a valid entry, get into level 0
-        // and try to free all page tables pointed to by
-        // all valid entries in level 0 page directory,
-        // then try to free this level 0 page directory
-        // and update level 1 entry
-        if (pde1 & PTE_V)
+        pde_t *root_entry = &pgdir[PDX1(root_va)];
+        if (!(*root_entry & PTE_V))
         {
-            pd0 = page2kva(pde2page(pde1));
-            // try to free all page tables
-            free_pd0 = 1;
-            do
+            continue;
+        }
+
+        struct Page *directory_page = pde2page(*root_entry);
+        pde_t *directory = page2kva(directory_page);
+        uintptr_t va = start > root_va ? ROUNDDOWN(start, PTSIZE) : root_va;
+        for (; va < end && va < root_va + PDSIZE; va += PTSIZE)
+        {
+            pde_t *entry = &directory[PDX0(va)];
+            if (!(*entry & PTE_V))
             {
-                pde0 = pd0[PDX0(d0start)];
-                if (pde0 & PTE_V)
-                {
-                    pt = page2kva(pde2page(pde0));
-                    // try to free page table
-                    free_pt = 1;
-                    for (int i = 0; i < NPTEENTRY; i++)
-                        if (pt[i] & PTE_V)
-                        {
-                            free_pt = 0;
-                            break;
-                        }
-                    // free it only when all entry are already invalid
-                    if (free_pt)
-                    {
-                        free_page(pde2page(pde0));
-                        pd0[PDX0(d0start)] = 0;
-                    }
-                }
-                else
-                    free_pd0 = 0;
-                d0start += PTSIZE;
-            } while (d0start != 0 && d0start < d1start + PDSIZE && d0start < end);
-            // free level 0 page directory only when all pde0s in it are already invalid
-            if (free_pd0)
+                continue;
+            }
+            struct Page *table_page = pde2page(*entry);
+            if (page_table_empty(page2kva(table_page), NPTEENTRY))
             {
-                free_page(pde2page(pde1));
-                pgdir[PDX1(d1start)] = 0;
+                *entry = 0;
+                free_page(table_page);
             }
         }
-        d1start += PDSIZE;
-        d0start = d1start;
-    } while (d1start != 0 && d1start < end);
+
+        if (page_table_empty(directory, NPDEENTRY))
+        {
+            *root_entry = 0;
+            free_page(directory_page);
+        }
+    }
 }
 
 
-//lab5 function3 YOUR CODE 
+//lab5 function3 2413646: copy user mappings or stage shared COW mappings
+int
+copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)
+{
+    assert(start % PGSIZE == 0 && end % PGSIZE == 0);
+    assert(USER_ACCESS(start, end));
 
+    for (uintptr_t va = start; va < end; va += PGSIZE)
+    {
+        pte_t *ptep = get_pte(from, va, 0);
+        if (ptep == NULL || (*ptep & (PTE_U | PTE_V)) != (PTE_U | PTE_V))
+        {
+            continue;
+        }
+        struct Page *page = pte2page(*ptep);
+        uint32_t perm = *ptep & PTE_USER;
+        if (share)
+        {
+            if (*ptep & (PTE_W | PTE_COW))
+            {
+                perm = (perm & ~PTE_W) | PTE_COW;
+            }
+        }
+        else
+        {
+            struct Page *source = page;
+            page = alloc_page();
+            if (page == NULL)
+            {
+                return -E_NO_MEM;
+            }
+            memcpy(page2kva(page), page2kva(source), PGSIZE);
+            if (*ptep & PTE_COW)
+            {
+                perm |= PTE_W;
+            }
+        }
 
-//lab4 请补充你在lab4中的代码
+        int ret = page_insert(to, page, va, perm);
+        if (ret != 0)
+        {
+            if (!share)
+            {
+                free_page(page);
+            }
+            return ret;
+        }
+    }
+    return 0;
+}
 
 
 // invalidate a TLB entry, but only if the page tables being
@@ -581,12 +620,49 @@ static void check_boot_pgdir(void)
 // perm2str - use string 'u,r,w,-' to present the permission
 static const char *perm2str(int perm)
 {
-    static char str[4];
+    static char str[5];
     str[0] = (perm & PTE_U) ? 'u' : '-';
-    str[1] = 'r';
+    str[1] = (perm & PTE_R) ? 'r' : '-';
     str[2] = (perm & PTE_W) ? 'w' : '-';
-    str[3] = '\0';
+    str[3] = (perm & PTE_X) ? 'x' : '-';
+    str[4] = '\0';
     return str;
+}
+
+static void
+print_pgtable(const pte_t *table, uintptr_t base, uintptr_t span)
+{
+    for (size_t i = 0; i < NPTEENTRY; i++)
+    {
+        pte_t entry = table[i];
+        if (!(entry & PTE_V))
+        {
+            continue;
+        }
+        uintptr_t va = base + i * span;
+        if (span == PDSIZE && i >= NPDEENTRY / 2)
+        {
+            // Extend bit 38 into the upper bits of Sv39 virtual addresses.
+            va |= ~((uintptr_t)NPDEENTRY * PDSIZE - 1);
+        }
+        if (entry & (PTE_R | PTE_W | PTE_X))
+        {
+            cprintf("  [0x%016lx, 0x%016lx] %s\n", (unsigned long)va,
+                    (unsigned long)(va + (span - 1)), perm2str(entry & PTE_USER));
+        }
+        else if (span > PGSIZE)
+        {
+            print_pgtable(KADDR(PTE_ADDR(entry)), va, span / NPTEENTRY);
+        }
+    }
+}
+
+void
+print_pgdir(void)
+{
+    assert(current != NULL);
+    cprintf("Page directory for pid %d:\n", current->pid);
+    print_pgtable(KADDR(current->pgdir), 0, PDSIZE);
 }
 
 // get_pgtable_items - In [left, right] range of PDT or PT, find a continuous
@@ -632,52 +708,4 @@ static int get_pgtable_items(size_t left, size_t right, size_t start,
         return perm;
     }
     return 0;
-}
-
-// print_pgdir - walk the active page table and print valid entries grouped
-// by their permission. Triggered by SYS_pgdir; diagnostic only.
-void
-print_pgdir(void)
-{
-    cprintf("-------------------- BEGIN --------------------\n");
-    size_t left1, right1;
-    for (left1 = 0; left1 < NPDEENTRY;)
-    {
-        pde_t *pde = boot_pgdir_va + left1;
-        if (!(*pde & PTE_V))
-        {
-            left1++;
-            continue;
-        }
-        right1 = left1;
-        pde_t pde1 = *pde;
-        while (right1 < NPDEENTRY && boot_pgdir_va[right1] == pde1)
-        {
-            right1++;
-        }
-        cprintf("PDE(%u) [0x%lx, 0x%lx) addr: 0x%lx, perm: %s\n",
-                right1 - left1, left1 * PDSIZE, right1 * PDSIZE,
-                PTE_ADDR(pde1), perm2str(pde1));
-
-        pte_t *pt = (pte_t *)KADDR(PDE_ADDR(pde1));
-        size_t left2 = 0;
-        while (left2 < NPTEENTRY)
-        {
-            size_t right2;
-            int perm = get_pgtable_items(0, NPTEENTRY, left2, pt,
-                                         &left2, &right2);
-            if (perm == 0)
-            {
-                break;
-            }
-            cprintf("  PTE(%u) [0x%lx, 0x%lx) perm: %s\n",
-                    right2 - left2,
-                    left1 * PDSIZE + left2 * PTSIZE,
-                    left1 * PDSIZE + right2 * PTSIZE,
-                    perm2str(perm));
-            left2 = right2;
-        }
-        left1 = right1;
-    }
-    cprintf("--------------------- END ---------------------\n");
 }

@@ -1,4 +1,5 @@
 #include <vmm.h>
+#include <cow.h>
 #include <sync.h>
 #include <string.h>
 #include <assert.h>
@@ -202,7 +203,51 @@ out:
     return ret;
 }
 
-//lab5 function3 YOUR CODE 
+//lab5 function3 2413646: duplicate every user virtual memory area
+int
+dup_mmap(struct mm_struct *to, struct mm_struct *from)
+{
+    list_entry_t *list = &from->mmap_list;
+    for (list_entry_t *le = list_next(list); le != list; le = list_next(le))
+    {
+        struct vma_struct *vma = le2vma(le, list_link);
+        struct vma_struct *copy = vma_create(vma->vm_start, vma->vm_end, vma->vm_flags);
+        if (copy == NULL)
+        {
+            return -E_NO_MEM;
+        }
+
+        // Register the range first so exit_mmap can undo a partial page copy.
+        insert_vma_struct(to, copy);
+        int ret = copy_range(to->pgdir, from->pgdir, vma->vm_start, vma->vm_end, 1);
+        if (ret != 0)
+        {
+            return ret;
+        }
+    }
+    //lab5 challenge 2413646: commit parent protection after all child mappings succeed
+    const pte_t writable = PTE_V | PTE_U | PTE_W;
+    bool changed = 0;
+    for (list_entry_t *le = list_next(list); le != list; le = list_next(le))
+    {
+        struct vma_struct *vma = le2vma(le, list_link);
+        for (uintptr_t va = vma->vm_start; va < vma->vm_end; va += PGSIZE)
+        {
+            pte_t *ptep = get_pte(from->pgdir, va, 0);
+            if (ptep != NULL && (*ptep & writable) == writable)
+            {
+                *ptep = (*ptep & ~(pte_t)PTE_W) | PTE_COW;
+                changed = 1;
+            }
+        }
+    }
+    if (changed)
+    {
+        asm volatile ("" ::: "memory");
+        flush_tlb();
+    }
+    return 0;
+}
 
 
 
@@ -235,7 +280,10 @@ bool copy_from_user(struct mm_struct *mm, void *dst, const void *src, size_t len
 
 bool copy_to_user(struct mm_struct *mm, void *dst, const void *src, size_t len)
 {
-    if (!user_mem_check(mm, (uintptr_t)dst, len, 1))
+    //lab5 challenge 2413646: split any COW mappings before writing user bytes
+    bool writable = mm == NULL ? user_mem_check(NULL, (uintptr_t)dst, len, 1)
+                               : len != 0 && cow_prepare_write(mm, (uintptr_t)dst, len) == 0;
+    if (!writable)
     {
         return 0;
     }

@@ -9,6 +9,7 @@ void kmalloc_init(void);
 
 void *kmalloc(size_t n);
 void kfree(void *objp);
+void kmalloc_trim(void);
 
 size_t kallocated(void);
 
