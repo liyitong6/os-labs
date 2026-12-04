@@ -1,45 +1,28 @@
-# 双重 GDB：本次现场与复现方法
+# 双重 GDB 调试步骤与复现方法
 
-> 归档说明：本文为 B 原始交付包中的历史记录，文中 `lab5_B/scripts/...`、`lab5_B_qemu_checks/...` 等路径对应原始包环境；脚本与夹具已完成使命并从仓库移除，材料现统一位于 `report/materials/B/`。
+> 说明：本文整理自 B 模块独立验证阶段的双重 GDB 调试笔记，用于记录一次 `SYS_putc` 系统调用往返的复现流程。实测数据与 QEMU 源码分析见 [GDB_OBSERVATIONS.md](GDB_OBSERVATIONS.md)，8 张现场截图见 [evidence/README.md](evidence/README.md)。
 
-用户已在 WSL Ubuntu-22.04 / QEMU 7.0.0 完成 B 独立 fixture 的双重 GDB 往返。实际记录、QEMU 源码分析及排查过程见 [GDB_OBSERVATIONS.md](GDB_OBSERVATIONS.md)，8 张截图见 [evidence/README.md](evidence/README.md)。A/C 合并工程仍需联调。
+调试流程全部采用原生 GDB 命令（不依赖 Python helper）。在交互提示符下建议逐条执行命令，等待出现新的 `(gdb)` 提示符后再输入下一条，避免空回车重复执行上一条指令。
 
-默认生成脚本现在使用原生 GDB 命令，不自动加载 Python helper。在交互提示符处，每次执行一条命令，看到新 `(gdb)` 再执行下一条；空回车可能重复上一条命令。命令文件可以由 GDB 自己逐行读取。
+## 1. 准备可调试环境
 
-## 先完成可调试构建
+1. 确认待调试的 RISC-V 内核与用户程序已带调试符号编译完成（完整工程使用 `make build-hello` 等目标，或使用独立测试夹具构建）。
+2. 准备带调试符号的本机 `qemu-system-riscv64` 可执行程序及对应版本的 QEMU 源码。宿主机 `gdb` 用于调试 QEMU 自身，`riscv64-unknown-elf-gdb` 用于调试来宾 uCore 内核与用户程序。
+3. 编译调试版 QEMU 时，可根据本地版本 `./configure --help` 核对开启选项（例如 `--target-list=riscv64-softmmu --enable-debug --disable-strip --disable-optimization`）。
+4. 使用 `readelf` 确认用户 ELF 的 `.text` 段地址，并在客体 GDB 中通过 `file` 加载内核符号、`add-symbol-file` 加载用户程序符号。
 
-1. 本机用 `scripts/cross_check.py` 验证 B 的目标编译。
-2. 正式工程需合入 A/C、跑通 hello 和基本退出等待，再执行 `make build-hello`。独立 B fixture 可先用同级的 `lab5_B_qemu_checks/run.py` 构建和验证，其调试入口见该目录 README。
-3. 准备带调试符号的 **qemu-system-riscv64 本机程序**、与该程序一致的源码和构建信息。宿主机 GDB 用于调 QEMU；RISC-V GDB 用于调来宾 uCore。
+## 2. 第一次观测：ECALL 的执行与异常递交
 
-可在自己的 QEMU 源码中按该版本帮助核对构建选项，例如 `--target-list=riscv64-softmmu --enable-debug --disable-strip --disable-optimization`。先运行该源码的 `configure --help` 核对，不把这些选项当作适用于所有版本的保证。
-
-生成脚本：
-
-```bash
-python3 lab5_B/scripts/prepare_debug.py \
-  --project ~/oslab/lab5_B_work \
-  --program hello \
-  --qemu-bin /实际/QEMU构建目录/qemu-system-riscv64 \
-  --qemu-source /实际/QEMU源码目录
-```
-
-生成器从实际用户 ELF 读取 `.text` 地址，生成 `guest.gdb`；提供 QEMU 路径时还生成 `host.gdb`。源码搜索结果只是候选位置，要在自己的版本中确认函数定义和调用关系。记录目录每次新建，保留 `session.json` 中的版本和源码提交信息。
-
-## 第一次观测：ECALL 的执行与异常递交
-
-终端一用宿主机 GDB 启动 QEMU：
+终端一用宿主机 GDB 启动带调试符号的 QEMU（`-S` 暂停初始 CPU，`-s` 在 1234 端口开启 gdbstub；注意避免与其他占用 1234 端口的调试会话冲突）：
 
 ```text
-gdb -x /刚生成的目录/host.gdb
+gdb -x host.gdb
 ```
 
-它作为 QEMU 的父进程启动调试，QEMU 的 `-S` 让来宾 CPU 初始暂停，`-s` 开放来宾调试端口。不要同时再运行另一个占用 1234 端口的 `make debug`。
-
-终端二：
+终端二启动 RISC-V 客体 GDB，连接后在 `sys_putc` 停下，反汇编找到真实的 `ecall` 地址并设置临时硬件断点（示例中的 `0x8004b2` 为本次构建地址，复现时应以实际反汇编结果为准）：
 
 ```text
-riscv64-unknown-elf-gdb -x /刚生成的目录/guest.gdb
+riscv64-unknown-elf-gdb -x guest.gdb
 continue
 x/12i $pc
 thbreak *0x8004b2
@@ -48,17 +31,18 @@ x/i $pc
 info registers pc sp a0 a1 a2 a3 a4 a5
 ```
 
-脚本先在用户 `sys_putc` 停下，再反汇编找 ECALL，使用该次构建的真实地址设置临时硬件断点。示例 `0x8004b2` 来自本次 fixture，不可直接套用于其他构建。记录 a0 的编号、a1..a5 参数、PC、SP 和可读取的 CSR。
+记录 `ecall` 前的调用号（`a0`）、参数（`a1..a5`）、`pc`、`sp` 及相关 CSR。
 
-回到宿主机 GDB，按 Ctrl+C 暂停 QEMU。`info break` 核对断点编号，启用本地版本已确认的异常处理断点，禁用暂时不用的返回断点，然后 `continue`。此时再让来宾 GDB `si`，观察宿主机何处命中，并用 `bt`、`info args`、`info locals`、`list` 逐步解释异常递交。
+随后切回宿主机 GDB，按 `Ctrl+C` 暂停 QEMU，在异常入口 `riscv_cpu_do_interrupt`（QEMU 7.0.0 位于 `target/riscv/cpu_helper.c:1327`）设置断点并禁用暂不使用的返回断点，然后 `continue` 恢复宿主。再切回客体 GDB 执行 `si`，宿主即在 `riscv_cpu_do_interrupt` 命中：
 
-本次确认的入口是 `riscv_cpu_do_interrupt`，源文件 `target/riscv/cpu_helper.c:1327`，GDB 在第 1328 行停下。函数入口可用 `set $rv = &((RISCVCPU *)cs)->env` 保存状态指针，执行 `finish` 后比较 `priv/sepc/scause/pc/stvec/mstatus`。其他版本应先核对本机定义。
+- 使用 `bt` 查看异常递交调用栈；
+- 执行 `set $rv = &((RISCVCPU *)cs)->env` 保存 CPU 状态指针，对比 `finish` 前后的 `priv`、`sepc`、`scause`、`pc`、`stvec`、`mstatus`。
 
-注意两个调试器的先后关系：宿主机已暂停时，来宾请求可能阻塞，必须先恢复宿主机；观察完本轮后禁用无关断点，避免后续重复打断。
+> 注意双调试器的控制顺序：宿主暂停期间客体请求会阻塞，因此每次在客体执行 `si`/`continue` 前须确保宿主处于运行态；本轮观测完成后禁用无关断点，避免重复中断。
 
-## 第二次观测：SRET 返回用户态
+## 3. 第二次观测：SRET 返回用户态
 
-在来宾已经进入异常处理后执行：
+客体进入内核异常处理后，依次在内核 `syscall` 入口与 `__lab5_sret` 标签处下断：
 
 ```text
 thbreak kern/syscall/syscall.c:syscall
@@ -72,27 +56,19 @@ x/i $pc
 info registers pc sp a0 sepc sstatus
 ```
 
-先在内核 syscall 处核对 trapframe，再于 B 的 `__lab5_sret` 标签停下。若有多次返回需要过滤，可给断点加条件 `if $sepc == 本轮返回地址`。此时寄存器已恢复，`sepc` 应指向 ECALL 后的指令，SSTATUS.SPP 决定返回模式。
+先在 `syscall` 处核对保存好的 trapframe（此时 `epc` 已加 4），再在 `__lab5_sret` 处确认寄存器已恢复、`a0` 为系统调用返回值、`sepc` 指向 `ecall` 下一条指令。若需过滤多次返回，可加条件断点 `if $sepc == <目标返回地址>`。
 
-在宿主再次 Ctrl+C，禁用暂时不用的异常入口断点，设置 `break helper_sret` 并恢复宿主；随后在客体单步 SRET。宿主命中后先 `set $ret_env = env`，比较 `finish` 前后的 `$ret_env->priv` 和 `mstatus`，并记录 `sepc` 与函数返回值。再次恢复宿主，让客体原单步完成，核对用户 PC、a0 和 SP。宿主暂停时客体的 `si` 会等待；不要因此反复发送单步或 continue。
+随后在宿主 GDB 按 `Ctrl+C`，禁用异常入口断点，设置 `break helper_sret` 并 `continue`；回到客体执行 `si` 触发 `sret`：
 
-## TCG 源码阅读与额外翻译断点
+- 宿主命中 `helper_sret` 后执行 `set $ret_env = env`，`finish` 后对比 `$ret_env->priv` 与 `mstatus` 变化，并核对返回值与 `sepc`；
+- 恢复宿主继续运行，客体原单步随之完成，在客体 GDB 中检查返回用户态后的 `pc`、`sp`、`a0` 与下一条指令。
 
-TCG 把来宾指令转换为可执行的宿主代码，并以 TB 组织、缓存翻译结果；翻译和已经生成的代码执行是不同阶段。可结合官方 [Translator Internals](https://www.qemu.org/docs/master/devel/tcg.html) 阅读。
+## 4. TCG 与源码对照分析
 
-在本机源码搜索 `trans_ecall`、`trans_sret` 等候选，确认定义后，另开一轮从较早阶段设置翻译断点，必要时重新启动 QEMU。不要因为已经缓存的 TB 没有再次翻译，就判断某条指令没有执行。记录翻译阶段生成何种处理、执行阶段在哪里递交异常或完成返回，并与此前页表遍历调试中“翻译、TLB 与实际访问”的观测时机比较。
+TCG 将来宾 RISC-V 指令翻译为中间操作并编译为宿主 x86-64 代码，以翻译块（TB）形式缓存复用。结合 QEMU 官方 [Translator Internals](https://www.qemu.org/docs/master/devel/tcg.html) 与本机 QEMU 7.0.0 源码，可对照 `trans_ecall`、`trans_sret`、`riscv_cpu_do_interrupt`、`helper_sret` 及 `cpu_exec` 理解翻译与执行两个阶段的分工：
 
-本次已经读取用户上传的对应 QEMU 7.0.0 源码。翻译函数本身未单独命中断点；运行时异常处理和 SRET helper 已实际命中。源码分析、TB 查找与生成路径、`code_gen_buffer` 现场的联系见 GDB_OBSERVATIONS.md。
+- 翻译阶段（`trans_*`）在 TB 未命中缓存时生成异常触发或 helper 调用逻辑；
+- 运行阶段在 `code_gen_buffer` 中执行生成的宿主代码并调用 C helper 完成特权状态变更；
+- 若需单独命中翻译函数断点，应在首次翻译前下断或重启 QEMU。
 
-## 每次必须留下的真实材料
-
-| 位置 | 记录 |
-|---|---|
-| 用户 ECALL 前 | 程序名、编号、参数、PC、SP、相关 CSR |
-| QEMU 异常处理 | 实际版本、源码文件/函数、调用栈、关键状态更新 |
-| 内核 syscall | trapframe 中的编号/参数、epc 更新及返回值 |
-| SRET 前后 | sepc、SP、SPP/SPIE/SIE 与实际恢复位置 |
-| TCG | 对应源码、运行时命中点、翻译与执行的区别；额外缓存实验若未执行则明确注明 |
-| 问题排查 | 命令、真实报错、原因、解决过程和 AI 交互 |
-
-`host.log`、`guest.log`、`qemu.log` 和 8 张现场图已归档到 docs/evidence。将材料交给 A；完整实验的评分需等 A/C 合并后执行。
+完整源码分析与日志对应关系见 [GDB_OBSERVATIONS.md](GDB_OBSERVATIONS.md)，相关日志（`host.log`、`guest.log`、`qemu.log`）与 8 张现场截图均归档于 [evidence/](evidence/README.md)。

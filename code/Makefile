@@ -113,7 +113,18 @@ UCFLAGS		+= $(addprefix -I,$(UINCLUDE))
 USER_BINS	:=
 
 $(call add_files_cc,$(call listf_cc,$(ULIBDIR)),ulibs,$(UCFLAGS))
-$(call add_files_cc,$(call listf_cc,$(USRCDIR)),uprog,$(UCFLAGS))
+# Every user program except divzero uses the normal -O2 flags.
+$(call add_files_cc,$(filter-out user/divzero.c,$(call listf_cc,$(USRCDIR))),uprog,$(UCFLAGS))
+
+# GCC 15 at -O2/-O1 strength-reduces "1 / zero" into a compare/branch sequence and
+# never emits a divide (C division by zero is undefined behavior), so the program
+# prints 0 instead of exercising the RISC-V ISA rule (div by zero => -1). Compile
+# only this file at -O0 so a real divw is emitted, then add it to the uprog packet
+# so the standard link rule below still builds __user_divzero.out.
+obj/user/divzero.o: user/divzero.c | obj/user/
+	@echo + cc-O0 $<
+	$(V)$(CC) -Iuser/ $(CFLAGS) $(UCFLAGS) -O0 -c $< -o $@
+__objs_uprog += obj/user/divzero.o
 
 UOBJS	:= $(call read_packet,ulibs libs)
 

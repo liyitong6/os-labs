@@ -97,7 +97,7 @@ assert(cow_value == 7);
 在已配置 RISC-V GCC 和 QEMU 的 WSL 终端执行：
 
 ```bash
-cd /mnt/d/OS-Lab/osprojects/lab5/code
+cd <repo>/code
 export GCCPREFIX=/opt/riscv/toolchain/bin/riscv64-unknown-elf-
 export PATH="/opt/riscv/qemu-4.1.1/bin:${GCCPREFIX%/*}:$PATH"
 ```

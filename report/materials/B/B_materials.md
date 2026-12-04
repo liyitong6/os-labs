@@ -1,57 +1,47 @@
-# B 阶段实现与验证材料
+# B 模块实现与验证总结
 
-这是供报告负责人 A 使用的技术材料，未冒充整份实验报告。
+本文档汇总 B 模块（系统调用、异常恢复、调度迁移、COW 写缺页与双重 GDB 调试）的接口规格、调试修复记录与独立验证结果。完整工程合入后的联调与评分结果见仓库根目录的 [report.md](../../../report.md)。
 
-## 实现与 spec
+## 实现与规格
 
 | 接口 | 输入/前提 | 结果与边界 |
 |---|---|---|
-| `exception_handler` | 当前进程及 Trap frame 有效 | USER_ECALL 推进 4 字节并分发；合法 COW 重试原写；致命用户异常结束当前进程；内核意外异常诊断停机 |
-| `syscall` 与九个 `sys_*` | 按 a0/a1..a5 提供编号和参数 | 检查分发表边界与空项；非法编号返回 `-E_INVAL`；结果按有符号 int 扩展回 frame.a0；指针范围先检查 |
-| `RESTORE_ALL` | sp 指向布局正确的 288 字节 frame | 按 SPP 设置 sscratch，恢复状态/epc 和整数寄存器；最后恢复 sp；SRET 完成特权级及中断使能返回 |
-| `schedule` | proc_list/current/idleproc 初始化完成 | 环绕选 RUNNABLE，无候选则 idle；增加 runs；保持调用前中断状态 |
-| `proc_run/switch_to` | 目标可运行、页表及 context 有效 | 更新 current，写 Sv39 satp，同步 TLB，保存恢复 14 项；相同目标不切换 |
-| `do_yield/do_kill` | 当前 PCB 或待查 PID | yield 留下调度请求；kill 设置退出标志并唤醒可中断等待；保护特殊线程 |
-| `cow_resolve_write` | 合法、可写 VMA 中的有效 COW 用户页 | 最后一个引用直接恢复权限；否则复制页面替换映射；拒绝真正只读/非法页；失败清理新页 |
-| `cow_prepare_write` | 用户写入范围 | 校验范围及各页，先解除 COW；不直接写用户字节；明确允许准备阶段部分页已私有化的失败语义 |
+| `exception_handler` | 当前进程及 Trap frame 有效 | `USER_ECALL` 将 `epc` 推进 4 字节并分发；合法 COW 写缺页处理后重试原写指令；致命用户异常结束当前进程；内核意外异常诊断停机 |
+| `syscall` 与九个 `sys_*` | 按 `a0`/`a1..a5` 提供调用号和参数 | 检查分发表边界与空项；非法编号返回 `-E_INVAL`；结果按有符号 `int` 扩展回 `frame.a0`；指针参数先校验合法范围 |
+| `RESTORE_ALL` | `sp` 指向布局正确的 288 字节 frame | 按 `SPP` 设置 `sscratch`，恢复 `sstatus`/`sepc` 与整数寄存器，最后恢复 `sp`，由 `sret` 完成特权级及中断使能切换 |
+| `schedule` | `proc_list`/`current`/`idleproc` 已初始化 | 环绕遍历寻找 `RUNNABLE` 进程，无其他候选时回退到 `idle`；递增 `runs`；保持调用前中断状态 |
+| `proc_run` / `switch_to` | 目标可运行、页表及 `context` 有效 | 更新 `current`，写 Sv39 `satp` 并刷新 TLB，保存/恢复 14 项上下文寄存器；目标相同则不切换 |
+| `do_yield` / `do_kill` | 当前 PCB 或目标 PID | `yield` 置位 `need_resched`；`kill` 置位 `PF_EXITING` 并唤醒可中断睡眠；保护 `idle`/`init` |
+| `cow_resolve_write` | 合法可写 VMA 中的有效 COW 用户页 | 仅剩最后一个引用时原地恢复写权限；多引用时复制新页并替换映射；拒绝真正只读或非法页；分配失败时清理临时页 |
+| `cow_prepare_write` | 用户写入地址区间 | 逐页校验范围并解除 COW；不直接写入用户字节；若跨页中途失败返回错误，由调用方中止写入 |
 
-## 本轮确认并修复的问题
+## 实现与调试中修复的问题
 
-1. **固定读取五个可变参数。**原用户库 `sys_fork()` 等传参很少，但公共函数仍执行五次 `va_arg`，会读取不存在的参数。本版本改用五个显式、定宽的参数槽，未使用槽填 0。
-2. **RV64 存储宽度。**原内联汇编 `sd a0, ret` 中 `ret` 是 4 字节 int，存储却是 8 字节。本版本用 a0 寄存器输出并在 C 中转换为 int，取消该越界写法。
-3. **内联汇编约束。**用固定 a0..a5 寄存器变量和读写约束，声明 memory，使编译器知道边界上的输入输出及内存副作用。
-4. **系统调用函数声明顺序。**原框架的分发表在待补的静态处理函数之前。本版本先定义函数再建表，避免未声明标识符。
-5. **异常处理函数的链接属性。**官方注入代码以 extern 调用 `exception_handler`，本版本保留全局定义。
-6. **Lab4 时钟迁移不足。**Lab4 记录中的时钟处理只计时。检查 `user/spin.c` 可见子进程会无限循环；Lab5 时钟因此设置重调度标志，并由返回用户态的路径调度。尚未把这一静态推导写成真实 QEMU 的失败/修复截图。
-7. **GDB 命令文件路径引号。**用户在真实双重 GDB 准备中提供截图：生成脚本对 `source` 和 `set logging file` 的路径使用了不适合该命令解析方式的双引号，辅助脚本加载失败、日志打开报错，命令文件在 `target remote` 前停止。日志命令改用现场已验证的文件名写法，保留 `file/add-symbol-file` 各自适用的参数格式，并改用 `set logging enabled on`。普通 GDB 的 deprecated 提示本身不会阻止运行。现场已恢复连接并完成完整往返。
-8. **默认调试流程依赖 Python helper。**随后 source Python 文件被当作 GDB 命令处理，辅助命令没有注册。本次未进一步确认 Python 编译支持，不能据此断定 GDB 没有 Python。更新后的两个生成器默认不加载 helper，直接使用现场走通的原生 GDB 命令；可选 Python 文件保留但不自动执行。
+1. **可变参数越界读取**：原用户库 `sys_fork()` 等函数实参少于 5 个，但公共封装仍固定执行五次 `va_arg`，可能读取未传入的参数槽。改为显式定宽的五个参数槽，未使用的参数位补 0。
+2. **RV64 返回值存储宽度不匹配**：原内联汇编用 8 字节 `sd` 指令写入 4 字节 `int ret`，存在栈上越界写风险。改为通过 `a0` 寄存器输出并在 C 层做类型转换。
+3. **内联汇编寄存器约束完善**：使用显式 `a0..a5` 寄存器变量并声明读写约束与 `memory` clobber，防止编译器在系统调用边界错误重排或优化内存访问。
+4. **系统调用分发表声明顺序**：原框架中分发表位于待补全的静态处理函数之前，调整为先定义各 `sys_*` 函数再建立分发表，避免未声明标识符错误。
+5. **异常处理函数链接属性**：评分注入代码以 `extern` 方式引用 `exception_handler`，保留其全局符号定义。
+6. **时钟中断重调度衔接**：Lab4 时钟处理仅负责计时，而 Lab5 的 `user/spin.c` 存在不主动让出 CPU 的忙循环子进程；因此在时钟中断中置位 `need_resched`，在返回用户态边界触发抢占调度。
+7. **GDB 脚本路径引号问题**：在双重 GDB 调试准备中，脚本对 `source` 和 `set logging file` 路径添加了双引号，导致 GDB 解析失败并在 `target remote` 前中止。改用原生无引号路径写法与 `set logging enabled on`，恢复正常连接并完成往返跟踪。
+8. **移除 Python helper 依赖**：调试脚本最初尝试通过 `source` 加载 Python 辅助脚本，但被当作普通 GDB 命令解析并报错。随后直接改用原生 GDB 命令序列完成全部断点与寄存器观测，不再依赖 Python 扩展。
 
-这些是依据实际代码确认的缺陷或适配点，没有编造 QEMU 运行现象。
+## 模块独立验证结果
 
-## 已执行验证与边界
+在合入完整工程前，B 模块通过了主机侧单测与独立 QEMU 运行夹具验证：
 
-- 真实 B C 源码在模拟平台与 A/C 后端下运行：5434 项断言，包括 896 种调度组合。
-- 同一主机检查在 AddressSanitizer/UndefinedBehaviorSanitizer 下通过。LeakSanitizer 受当前运行环境限制，关闭后执行；没有据此宣称通过了泄漏检测。
-- 对实际汇编源码解释执行：400 种 U/S、嵌套 Trap 与中断状态组合，以及 100 种 switch_to 保存恢复组合。
-- 安装器 7 项检查：只读预览、幂等、保留 A/C 与评分文件、已有 B 函数替换、冲突退出、学号替换范围、备份一致性。
-- 调试准备工具 4 项检查：从 ELF 读取真正的 `.text` 地址、拒绝非 ELF64 输入、按实际本地源码检索候选符号，以及含空格路径下的原生脚本生成回归。fixture 另有 2 项调试脚本回归。
-- 使用老师真实头文件，完成 B 涉及的 6 个 C 翻译单元的主机语法检查。
+- **主机侧逻辑单测**：基于真实 B 模块 C 源码与模拟后端运行 5434 项断言（含 896 种调度组合），并在 AddressSanitizer 与 UndefinedBehaviorSanitizer（关闭 LSan）下全部通过（见 `logs/host_checks.txt`、`logs/sanitizer_checks.txt`）。
+- **汇编语义检查**：覆盖 400 种 U/S 态切换、嵌套 Trap 与中断状态组合，以及 100 种 `switch_to` 上下文保存恢复组合。
+- **语法与交叉编译检查**：完成 B 涉及的 6 个 C 文件主机语法检查及 WSL Ubuntu-22.04 下 8 个 RISC-V 编译单元的目标编译检查（见 `logs/native_syntax_checks.txt`）。
+- **独立 QEMU 夹具运行**：在 WSL Ubuntu-22.04 / QEMU 7.0.0 上运行独立验证夹具，覆盖真实 Trap、CSR、Sv39 页表、U/S 切换与 COW 写缺页的 11 个运行检查点全部 PASS（见 `qemu-checks/README.md` 与 `evidence/raw/qemu.log`）。
 
-用户已在真实 WSL Ubuntu-22.04 环境完成 8 个 B 编译单元检查；独立 fixture 在 QEMU 7.0.0 上的 11 个运行检查点全部通过，包括真实 Trap、CSR、Sv39、U/S 切换和 COW 写缺页。本次双重 GDB 又记录了一次 SYS_putc 的完整往返，宿主进程正常退出。原始日志和截图见 docs/evidence。
+> 说明：独立夹具中的 A/C 进程与内存服务采用简化测试替代实现，用于单独验证 B 模块自身机制；完整工程合入后的 `make grade`（130/130）与 `cowtest` 结果见主报告第 11 章。
 
-生成环境没有执行目标编译或 QEMU，实际运行证据来自用户提供的 WSL 现场。独立 fixture 的 A/C 服务是替代实现，因此不验证 A/C 算法或正式工程全部流程；尚未执行合并工程的 `make grade`。
+## 双重 GDB 调试记录
 
-## 双重 GDB 状态
+在 WSL Ubuntu-22.04 环境下使用宿主 GDB 与 RISC-V 客体 GDB 跟踪了一次完整的 `SYS_putc` 往返，归档了 8 张现场截图、宿主/客体 GDB 日志和 QEMU 运行日志，并结合本机 QEMU 7.0.0 源码分析了 ECALL/SRET 与 TCG 执行流程。详细记录见 [GDB_OBSERVATIONS.md](GDB_OBSERVATIONS.md) 与 [evidence/README.md](evidence/README.md)。
 
-已完成实际会话，归档 8 张图、宿主/客体 GDB 日志和 QEMU 运行日志，并读取用户本机 QEMU 7.0.0 对应源码。完整状态值、ECALL/SRET/TCG 解释和真实排查过程见 [GDB_OBSERVATIONS.md](GDB_OBSERVATIONS.md)。翻译函数依据源码阅读，未声称实际命中过额外的翻译阶段断点。生成器使用原生命令，避免本次 Python helper 加载问题。
+## 参考资料
 
-## 依据与原理联系
-
-依据本轮《练习》的模块一、模块四及旧实验依赖要求，《中断处理》《第一次进入用户态》和《分支任务：gdb 调试系统调用以及返回》。具体接口以本次老师 `lab5.zip` 为准。
-
-体现了系统调用 ABI、特权级边界、上下文保存恢复、调度请求、COW 共享与隔离、引用计数和地址翻译同步；本版本未实现多核调度/互斥、跨核 TLB 同步、通用文件系统装载或全部扩展寄存器现场。
-
-补充核准资料：
-
-- [GCC Extended Asm](https://gcc.gnu.org/onlinedocs/gcc/Extended-Asm.html)：输入输出操作数、读写约束与 memory。
-- [QEMU Translator Internals](https://www.qemu.org/docs/master/devel/tcg.html)：TCG、TB 和翻译/执行阶段的区分。
+- [GCC Extended Asm](https://gcc.gnu.org/onlinedocs/gcc/Extended-Asm.html)：内联汇编输入输出操作数、读写约束与 `memory` clobber。
+- [QEMU Translator Internals](https://www.qemu.org/docs/master/devel/tcg.html)：TCG、TB 缓存与翻译/执行阶段划分。

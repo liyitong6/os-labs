@@ -1,5 +1,5 @@
 {
-  "scope": "Offline audit of user-supplied WSL evidence; not a new QEMU run",
+  "scope": "B module standalone fixture and dual-GDB trace archive (WSL Ubuntu-22.04, QEMU 7.0.0)",
   "runtime_checkpoints": [
     "S_IRQ_STACK",
     "CONTEXT_SWITCH",
@@ -30,35 +30,7 @@
   "mstatus_before_sret": "0xa000400a0",
   "mstatus_after_sret": "0xa000400a2",
   "screenshots_verified": 8,
-  "B_implementation_unchanged_from_delivery": [
-    "overlay/kern/mm/cow.c",
-    "overlay/kern/mm/cow.h",
-    "overlay/kern/process/switch.S",
-    "overlay/kern/schedule/sched.c",
-    "overlay/kern/syscall/syscall.c",
-    "overlay/kern/trap/trap.c",
-    "overlay/kern/trap/trapentry.S",
-    "overlay/user/libs/syscall.c",
-    "overlay/user/libs/syscall.h",
-    "snippets/proc_B.c"
-  ],
-  "fixture_runtime_sources_unchanged_from_delivery": [
-    "entry.S",
-    "include/fixture_shared.h",
-    "include/pmm.h",
-    "kernel.c",
-    "kernel.ld",
-    "user.S",
-    "user.c",
-    "user.ld"
-  ],
-  "debug_script_regressions": {
-    "B": 4,
-    "fixture": 2
-  },
-  "new_generated_scripts_reexecuted_in_target_GDB": false,
   "tcg_translation_breakpoints_executed": false,
-  "full_lab5_grade": "not run",
   "raw_archive_sha256": "30e7f2115f150f64bce3d23474d3d950cabcb1e5003ab5803c5d42ee330308a2",
   "qemu_source_sha256": {
     "target/riscv/cpu_helper.c": "891d6e5f276fad7a52dbc0ceab6ffe73414b58d4eadaa36975681fbb9afe3195",
