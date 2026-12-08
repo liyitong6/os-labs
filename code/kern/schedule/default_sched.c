@@ -4,7 +4,7 @@
 #include <assert.h>
 #include <default_sched.h>
 
-//lab6 function2 2412933
+//lab6 function2 2413524
 static void
 RR_init(struct run_queue *rq)
 {
