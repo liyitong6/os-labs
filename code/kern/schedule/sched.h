@@ -44,6 +44,7 @@ struct run_queue
     int max_time_slice;
     // For lab6 only
     skew_heap_entry_t *lab6_run_pool;
+    uint32_t stride_base;                  // stride of the last selected process
 };
 
 void sched_init(void);

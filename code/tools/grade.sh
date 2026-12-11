@@ -41,7 +41,7 @@ gdbport='1234'
 gdb_in="$(make_print GRADE_GDB_IN)"
 
 ## qemu & qemuopts
-qemu="$(make_print qemu)"
+qemu="$(make_print QEMU)"
 
 qemu_out="$(make_print GRADE_QEMU_OUT)"
 

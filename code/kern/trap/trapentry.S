@@ -66,15 +66,65 @@ _save_context:
     .endm
 
     .macro RESTORE_ALL
-
-    #lab5:填写你在lab5中实现的代码
+    LOCAL _restore_kernel_return
+    LOCAL _restore_integer_registers
+    #lab3 / lab5 2412933: restore both U and S return paths
+    LOAD s1, 32*REGBYTES(sp)
+    LOAD s2, 33*REGBYTES(sp)
+    andi s0, s1, SSTATUS_SPP
+    bnez s0, _restore_kernel_return
+    # Returning to U: remember the unwound kernel stack for its next trap.
+    addi s0, sp, 36*REGBYTES
+    csrw sscratch, s0
+    j _restore_integer_registers
+_restore_kernel_return:
+    # Returning to S: a subsequent S trap must keep its existing kernel stack.
+    csrw sscratch, zero
+_restore_integer_registers:
+    # Keep interrupts masked until SRET restores SIE from SPIE.
+    andi s1, s1, -3
+    csrw sstatus, s1
+    csrw sepc, s2
+    LOAD x1, 1*REGBYTES(sp)
+    LOAD x3, 3*REGBYTES(sp)
+    LOAD x4, 4*REGBYTES(sp)
+    LOAD x5, 5*REGBYTES(sp)
+    LOAD x6, 6*REGBYTES(sp)
+    LOAD x7, 7*REGBYTES(sp)
+    LOAD x8, 8*REGBYTES(sp)
+    LOAD x9, 9*REGBYTES(sp)
+    LOAD x10, 10*REGBYTES(sp)
+    LOAD x11, 11*REGBYTES(sp)
+    LOAD x12, 12*REGBYTES(sp)
+    LOAD x13, 13*REGBYTES(sp)
+    LOAD x14, 14*REGBYTES(sp)
+    LOAD x15, 15*REGBYTES(sp)
+    LOAD x16, 16*REGBYTES(sp)
+    LOAD x17, 17*REGBYTES(sp)
+    LOAD x18, 18*REGBYTES(sp)
+    LOAD x19, 19*REGBYTES(sp)
+    LOAD x20, 20*REGBYTES(sp)
+    LOAD x21, 21*REGBYTES(sp)
+    LOAD x22, 22*REGBYTES(sp)
+    LOAD x23, 23*REGBYTES(sp)
+    LOAD x24, 24*REGBYTES(sp)
+    LOAD x25, 25*REGBYTES(sp)
+    LOAD x26, 26*REGBYTES(sp)
+    LOAD x27, 27*REGBYTES(sp)
+    LOAD x28, 28*REGBYTES(sp)
+    LOAD x29, 29*REGBYTES(sp)
+    LOAD x30, 30*REGBYTES(sp)
+    LOAD x31, 31*REGBYTES(sp)
+    LOAD x2, 2*REGBYTES(sp)
     .endm
 
     .globl __alltraps
 __alltraps:
     SAVE_ALL
 
-    #lab3:填写你在lab3中完成的代码
+    #lab3 2413646: pass the saved trapframe to the C handler
+    mv a0, sp
+    jal trap
     # sp should be the same as before "jal trap"
 
     .globl __trapret

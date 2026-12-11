@@ -22,10 +22,6 @@
 static void print_ticks()
 {
     cprintf("%d ticks\n", TICK_NUM);
-#ifdef DEBUG_GRADE
-    cprintf("End of Test.\n");
-    panic("EOT: kernel seems ok.");
-#endif
 }
 
 /* idt_init - initialize IDT to each of the entry points in kern/trap/vectors.S */
@@ -95,12 +91,61 @@ void print_regs(struct pushregs *gpr)
 
 extern struct mm_struct *check_mm_struct;
 
-//lab6 function1-2 YOUR CODE update interrupt_handler
+//lab3 dependency / lab6 function1-2 2413646: forward clock ticks to the scheduler
+void
+interrupt_handler(struct trapframe *tf)
+{
+    uintptr_t irq = tf->cause & ~((uintptr_t)1 << 63);
+    switch (irq)
+    {
+    case IRQ_S_TIMER:
+        clock_set_next_event();
+        ticks++;
+        if (current != NULL)
+        {
+            sched_class_proc_tick(current);
+        }
+        if (ticks % TICK_NUM == 0)
+        {
+            print_ticks();
+        }
+        break;
+    case IRQ_S_SOFT:
+        clear_csr(sip, MIP_SSIP);
+        cprintf("Supervisor software interrupt\n");
+        break;
+    case IRQ_S_EXT:
+        cprintf("Supervisor external interrupt\n");
+        break;
+    default:
+        cprintf("Unknown interrupt: cause %lu\n", (unsigned long)irq);
+        print_trapframe(tf);
+        break;
+    }
+}
 
 void kernel_execve_ret(struct trapframe *tf, uintptr_t kstacktop);
 
 
-//lab5 请补充你在lab5中的代码
+//lab5 function1 2413646: dispatch user syscalls and handle fatal exceptions
+void
+exception_handler(struct trapframe *tf)
+{
+    if (tf->cause == CAUSE_USER_ECALL)
+    {
+        tf->epc += 4;
+        syscall();
+        return;
+    }
+
+    print_trapframe(tf);
+    if (!trap_in_kernel(tf) && current != NULL)
+    {
+        do_exit(-E_KILLED);
+        panic("do_exit returned after a fatal user exception");
+    }
+    panic("unhandled kernel exception");
+}
 
 
 static inline void trap_dispatch(struct trapframe *tf)

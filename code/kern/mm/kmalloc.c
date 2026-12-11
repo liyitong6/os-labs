@@ -193,6 +193,47 @@ static void slob_free(void *block, int size)
 	spin_unlock_irqrestore(&slob_lock, flags);
 }
 
+//lab5 function3 2413646: return complete free SLOB pages to the page allocator
+void kmalloc_trim(void)
+{
+	unsigned long flags;
+	spin_lock_irqsave(&slob_lock, flags);
+	// The old allocation cursor may point into a block about to be released.
+	slobfree = &arena;
+	slob_t **link = &arena.next;
+	while (*link != &arena)
+	{
+		slob_t *block = *link;
+		uintptr_t start = (uintptr_t)block;
+		uintptr_t end = start + block->units * SLOB_UNIT;
+		uintptr_t first = ROUNDUP(start, PAGE_SIZE);
+		uintptr_t limit = ROUNDDOWN(end, PAGE_SIZE);
+		if (first >= limit)
+		{
+			link = &block->next;
+			continue;
+		}
+
+		// Splice around the full pages, retaining any partial-page fragments.
+		slob_t *next = block->next;
+		if (start < first)
+		{
+			block->units = (first - start) / SLOB_UNIT;
+			link = &block->next;
+		}
+		if (limit < end)
+		{
+			slob_t *tail = (slob_t *)limit;
+			tail->units = (end - limit) / SLOB_UNIT;
+			*link = tail;
+			link = &tail->next;
+		}
+		*link = next;
+		free_pages(kva2page((void *)first), (limit - first) / PAGE_SIZE);
+	}
+	spin_unlock_irqrestore(&slob_lock, flags);
+}
+
 void slob_init(void)
 {
 	cprintf("use SLOB allocator\n");

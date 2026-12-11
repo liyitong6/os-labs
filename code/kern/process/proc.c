@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <assert.h>
 #include <unistd.h>
+#include <sbi.h>
 
 /* ------------- process/thread mechanism design&implementation -------------
 (an simplified Linux process/thread mechanism )
@@ -84,7 +85,67 @@ void enter_user_frame(struct trapframe *dst, const struct trapframe *src, size_t
     __attribute__((noreturn));
 void switch_to(struct context *from, struct context *to);
 
-//lab6 function1-1 YOUR CODE update alloc_proc 
+//lab4 2412933: restore process switching for the Lab 6 scheduler
+void
+proc_run(struct proc_struct *proc)
+{
+    assert(proc != NULL && current != NULL && proc->state == PROC_RUNNABLE);
+    if (proc != current)
+    {
+        bool intr_flag;
+        local_intr_save(intr_flag);
+        struct proc_struct *prev = current;
+        current = proc;
+        if (prev->pgdir != proc->pgdir)
+        {
+            lsatp(proc->pgdir);
+            flush_tlb();
+            asm volatile ("fence.i" ::: "memory");
+        }
+        switch_to(&prev->context, &proc->context);
+        local_intr_restore(intr_flag);
+    }
+}
+
+//lab5 function2 2413524 update alloc_proc
+// alloc_proc - allocate a PCB and fill every field with a safe default.
+static struct proc_struct *
+alloc_proc(void)
+{
+    struct proc_struct *proc = kmalloc(sizeof(struct proc_struct));
+    if (proc != NULL)
+    {
+        proc->state = PROC_UNINIT;
+        proc->pid = -1;
+        proc->runs = 0;
+        proc->kstack = 0;
+        proc->need_resched = 0;
+        proc->parent = NULL;
+        proc->mm = NULL;
+        memset(&proc->context, 0, sizeof(struct context));
+        proc->tf = NULL;
+        // A kernel thread runs on the kernel root page table by default.
+        proc->pgdir = boot_pgdir_pa;
+        proc->flags = 0;
+        list_init(&proc->list_link);
+        list_init(&proc->hash_link);
+        memset(proc->name, 0, sizeof(proc->name));
+
+        // Lab5 exit/wait and process-relation fields.
+        proc->exit_code = 0;
+        proc->wait_state = 0;
+        proc->cptr = proc->optr = proc->yptr = NULL;
+
+        //lab6 function1-1 2413646: initialize the scheduler fields
+        proc->rq = NULL;
+        list_init(&proc->run_link);
+        proc->time_slice = 0;
+        skew_heap_init(&proc->lab6_run_pool);
+        proc->lab6_stride = 0;
+        proc->lab6_priority = 1;
+    }
+    return proc;
+}
 
 // set_proc_name - set the name of proc
 char *
@@ -268,6 +329,117 @@ put_pgdir(struct mm_struct *mm)
     free_page(kva2page(mm->pgdir));
 }
 
+//lab5 function3 2413646 update copy_mm
+static int
+copy_mm(uint32_t clone_flags, struct proc_struct *proc)
+{
+    struct mm_struct *old_mm = current->mm;
+    if (old_mm == NULL)
+    {
+        return 0;
+    }
+    if (clone_flags & CLONE_VM)
+    {
+        mm_count_inc(old_mm);
+        proc->mm = old_mm;
+        proc->pgdir = current->pgdir;
+        return 0;
+    }
+
+    struct mm_struct *mm = mm_create();
+    if (mm == NULL)
+    {
+        return -E_NO_MEM;
+    }
+    int ret = setup_pgdir(mm);
+    if (ret != 0)
+    {
+        mm_destroy(mm);
+        return ret;
+    }
+    ret = dup_mmap(mm, old_mm);
+    if (ret != 0)
+    {
+        exit_mmap(mm);
+        put_pgdir(mm);
+        mm_destroy(mm);
+        return ret;
+    }
+
+    set_mm_count(mm, 1);
+    proc->mm = mm;
+    proc->pgdir = PADDR(mm->pgdir);
+    return 0;
+}
+
+
+
+//lab5 function2 2413646
+static void
+copy_thread(struct proc_struct *proc, uintptr_t stack, struct trapframe *tf)
+{
+    uintptr_t kstack_top = proc->kstack + KSTACKSIZE;
+    proc->tf = (struct trapframe *)kstack_top - 1;
+    *proc->tf = *tf;
+    proc->tf->gpr.a0 = 0;
+    proc->tf->gpr.sp = (tf->status & SSTATUS_SPP) ? kstack_top : stack;
+
+    // switch_to enters forkret with room below the trapframe for its stack.
+    proc->context.sp = (uintptr_t)proc->tf;
+    proc->context.ra = (uintptr_t)forkret;
+}
+
+
+//lab5 function3 2413646
+int
+do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
+{
+    if (tf == NULL || (current->mm == NULL && !(tf->status & SSTATUS_SPP)))
+    {
+        return -E_INVAL;
+    }
+
+    // Copy and publish the child in one single-hart critical section.
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    int ret = -E_NO_FREE_PROC;
+    if (nr_process >= MAX_PROCESS)
+    {
+        goto fork_out;
+    }
+
+    ret = -E_NO_MEM;
+    struct proc_struct *proc = alloc_proc();
+    if (proc == NULL)
+    {
+        goto fork_out;
+    }
+    proc->parent = current;
+    if ((ret = setup_kstack(proc)) != 0)
+    {
+        goto bad_fork_cleanup_proc;
+    }
+    if ((ret = copy_mm(clone_flags, proc)) != 0)
+    {
+        goto bad_fork_cleanup_kstack;
+    }
+
+    copy_thread(proc, stack, tf);
+    ret = proc->pid = get_pid();
+    hash_proc(proc);
+    set_links(proc);
+    wakeup_proc(proc);
+    goto fork_out;
+
+bad_fork_cleanup_kstack:
+    put_kstack(proc);
+bad_fork_cleanup_proc:
+    kfree(proc);
+fork_out:
+    local_intr_restore(intr_flag);
+    return ret;
+}
+
 
 
 #define __KERNEL_EXECVE(name, binary, size) ({           \
@@ -306,6 +478,31 @@ do_yield(void)
 {
     current->need_resched = 1;
     return 0;
+}
+
+//lab5 function4 2412933: restore process termination requests
+int
+do_kill(int pid)
+{
+    bool intr_flag;
+    int result = -E_INVAL;
+    local_intr_save(intr_flag);
+    struct proc_struct *proc = find_proc(pid);
+    if (proc != NULL && proc != idleproc && proc != initproc &&
+        proc->state != PROC_UNINIT && proc->state != PROC_ZOMBIE) {
+        if (proc->flags & PF_EXITING) {
+            result = -E_KILLED;
+        } else {
+            proc->flags |= PF_EXITING;
+            if (proc->state == PROC_SLEEPING &&
+                (proc->wait_state & WT_INTERRUPTED)) {
+                wakeup_proc(proc);
+            }
+            result = 0;
+        }
+    }
+    local_intr_restore(intr_flag);
+    return result;
 }
 
 void
@@ -770,8 +967,7 @@ static int
 init_main(void *arg)
 {
     (void)arg;
-    // lab6's SLOB has no kmalloc_trim; the leak check below stays valid because
-    // both baseline and final measurements are taken in the same allocator state.
+    kmalloc_trim();
     size_t free_before = nr_free_pages();
     size_t allocated_before = kallocated();
     if (kernel_thread(user_main, NULL, 0) <= 0)
@@ -786,8 +982,13 @@ init_main(void *arg)
     assert(ret == -E_BAD_PROC);
     cprintf("all user-mode processes have quit.\n");
     assert(initproc->cptr == NULL && nr_process == 2);
+    kmalloc_trim();
     assert(nr_free_pages() == free_before && kallocated() == allocated_before);
     cprintf("init check memory pass.\n");
+
+#ifdef DEBUG_GRADE
+    sbi_shutdown();
+#endif
 
     for (;;)
     {
