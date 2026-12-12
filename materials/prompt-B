@@ -1,29 +1,86 @@
-# Lab6 B 部分 Prompt
+# 提示词 1 · B 部分 RR 调度与进程管理衔接
 
-我负责 B 部分，包括 RR 时间片轮转、do_yield()、cpu_idle()，以及合并后的整机评分。环境是 WSL2 Ubuntu 22.04，使用 RISC-V 交叉编译器和 QEMU。
+[PROMPT]
 
-一、RR 调度规格
+我负责 riscv64-ucore Lab6 的 B 部分，包括 Round Robin（RR）调度、`do_yield()`、`cpu_idle()` 和合并后的整机验收。开发环境为 WSL2 Ubuntu 22.04，使用 RISC-V 交叉编译器和 QEMU。以下文件路径均相对于 `code/`。
 
-在 kern/schedule/default_sched.c 中检查这五个接口，并确认它们正确注册到 default_sched_class：
+请先读取工程中的 `kern/schedule/default_sched.c`、`kern/process/proc.c` 及相关调度接口，再按以下规格检查实现。若有缺失或不符合规格的地方，直接修改工程文件：
 
-1. RR_init() 初始化就绪队列和进程计数。
-2. RR_enqueue() 把可运行进程加入队尾，维护进程归属和队列计数。时间片耗尽或超出队列上限时，按骨架约定重置时间片。检查重复入队时的行为。
-3. RR_dequeue() 将属于当前队列的进程移出，复位链表节点并更新计数。检查对错误队列执行出队时的行为。
-4. RR_pick_next() 选择队首进程，空队列返回 NULL。选取和出队由各自的接口负责。
-5. RR_proc_tick() 处理当前进程的时间片。时间片耗尽时设置 need_resched，由公共调度框架在对应的时机调用 schedule()。
+- 在 `kern/schedule/default_sched.c` 的 `//lab6 function2` 标记处完成 RR 的五个接口，并注册 `default_sched_class`。
+- 在 `kern/process/proc.c` 中检查 `do_yield()` 和 `cpu_idle()`，需要时只修复这两个函数。
+- 保留 Lab6 标记、已填写的学号、已有头文件和公开接口。时钟中断、公共调度框架和 Stride 相关代码作为检查上下文。如果发现这些模块的问题，给出文件、位置和判断依据，交给对应负责人。
 
-二、进程管理衔接
+[RELY]
 
-在 kern/process/proc.c 中检查 do_yield() 和 cpu_idle()。do_yield() 设置当前进程的 need_resched，让它请求重新调度。cpu_idle() 在空闲进程需要重新调度时调用 schedule()。
+- `struct run_queue` 中与 RR 有关的字段是 `run_list`、`proc_num` 和 `max_time_slice`。时间片上限以工程中 `rq->max_time_slice` 和 `MAX_TIME_SLICE` 的实际定义为准。
+- `struct proc_struct` 中与本任务有关的字段是 `rq`、`run_link`、`time_slice` 和 `need_resched`。
+- 使用工程现有的 `list_init`、`list_add_before`、`list_del_init`、`list_next`、`list_empty` 和 `le2proc` 操作链表和取得进程。
+- 通用调度框架负责调用调度类接口，并负责实际的进程切换。RR 队列操作依赖调用方提供的临界区。按 `sched.c` 中已有的包装逻辑核对 `idleproc` 的处理。
+- 当前合并版默认运行 Stride。`priority` 的批次数用于观察 Stride 的 CPU 份额，RR 则有独立的评分测试。
 
-以 Lab6 现有接口和组内合并代码为基础。保留原有的 lab6 标记和已填写的学号。补丁范围限于 B 负责的代码。如果问题出现在时钟中断、公共调度框架或 Stride 中，请给出具体文件和依据，方便交给对应负责人。
+[GUARANTEE]
 
-三、验证与交付
+在 `default_sched.c` 实现以下接口，签名以工程为准：
 
-1. 检查空队列、多个进程依次入队和选取、队列计数、重复入队、时间片耗尽，以及进程主动让出 CPU 的路径。
-2. 先检查 B 涉及的两个源文件是否可交叉编译。整组合并后，在 code/ 下运行：
+```c
+static void RR_init(struct run_queue *rq);
+static void RR_enqueue(struct run_queue *rq, struct proc_struct *proc);
+static void RR_dequeue(struct run_queue *rq, struct proc_struct *proc);
+static struct proc_struct *RR_pick_next(struct run_queue *rq);
+static void RR_proc_tick(struct run_queue *rq, struct proc_struct *proc);
+```
+
+定义 `default_sched_class`，名称为 `"RR_scheduler"`，五个函数指针分别绑定到对应的 RR 接口。RR 按队列顺序调度等权进程，保持 Stride 专用字段原状。
+
+在 `proc.c` 中保持 `do_yield()` 和 `cpu_idle()` 的原有公开接口。完成后给出修改范围、验证命令、实际结果及仍待验证的项目。
+
+[SPECIFICATION]
+
+## RR_init
+
+- 调用时，`rq` 是有效的运行队列。
+- 初始化 `run_list` 为空链表、`proc_num` 为 0。保留合法的时间片上限，非正值按工程的 `MAX_TIME_SLICE` 设定。
+
+## RR_enqueue
+
+- 正常调用时，进程尚未挂入运行队列。
+- 将 `proc->run_link` 插到队尾，令 `proc->rq` 指向当前队列，并将 `proc_num` 加 1。
+- 时间片处于 `1` 到 `max_time_slice` 之间时保留剩余量。时间片耗尽、为负或超过上限时，重置为 `max_time_slice`。
+- 对重复入队，沿用工程的断言或防御性检查，确保链表、队列归属和计数一致。
+
+## RR_dequeue
+
+- 正常调用时，进程属于该队列，链表节点已挂入，队列计数大于 0。
+- 移除并初始化 `run_link`，将 `proc->rq` 清为 `NULL`，将 `proc_num` 减 1。保留进程的时间片和重新调度标记。
+- 对错误队列的出队请求，按工程约定拒绝，并保持队列状态一致。
+
+## RR_pick_next
+
+- 队列为空时返回 `NULL`。
+- 队列非空时返回 `run_list` 队首节点对应的进程。选取过程保持队列状态，实际出队由 `RR_dequeue()` 完成。
+
+## RR_proc_tick
+
+- 当前进程剩余时间片大于 0 时减 1。扣减后仍有剩余，保持原来的 `need_resched`。
+- 时间片降到 0 或调用时已耗尽时，将 `need_resched` 置 1。时间片为 0 时保持为 0。
+- 本函数负责记账和设置标记。通用调度框架根据该标记在合适的时机调用 `schedule()`。
+
+## do_yield 和 cpu_idle
+
+- `do_yield()` 将 `current->need_resched` 置 1，返回 0。主动让出后的切换由公共调度路径完成。
+- `cpu_idle()` 保持空闲循环。当 `current->need_resched` 为真时调用 `schedule()`，让就绪进程获得 CPU。
+
+## 验证与交付
+
+1. 核对空队列、队列计数、三个进程按入队顺序轮转、重复入队、错误出队、时间片耗尽和主动让出。每项记录输入、预期行为和观察结果。
+2. 在 `code/` 下先对 B 部分进行交叉编译，再对整组合并版评分：
+
+   ```bash
+   make obj/kern/schedule/default_sched.o obj/kern/process/proc.o
    make grade QEMU=/opt/qemu/bin/qemu-system-riscv64
-3. 区分 RR 自动测试和 QEMU 中实际启用的调度类。当前合并版默认启用 Stride，因此 priority 的批次数用于说明 Stride 的 CPU 份额。若验证 RR 的整机轮转，要确认启动日志显示 RR_scheduler。
-4. 输出逐项检查结果、必要的代码补丁，以及实际执行的命令和观察到的结果。遇到问题时，记录报错、定位依据、修复和复测结果。未执行的项目标为待验证。
+   ```
 
-最后用两个可运行进程举例，解释一个进程耗尽时间片后，如何设置 need_resched、回到队尾，再由队首进程接着运行。用这个例子帮助我准备 RR 部分的答辩。
+3. 区分评分中的 `RR Scheduler: OK` 与 QEMU 实际启动的调度类。若单独验证 RR 整机轮转，确认启动日志为 `sched class: RR_scheduler`。
+4. 遇到故障时记录原始报错、定位依据、修改位置和复测结果。根据实际执行情况写测试结果，待运行的项目标为待验证。
+
+最后用 P1、P2 两个可运行进程说明一次轮转。P1 的时间片耗尽时，解释 `RR_proc_tick()` 如何设置 `need_resched`，仍可运行的 P1 如何回到队尾，以及队首 P2 如何被选中并切换执行。
