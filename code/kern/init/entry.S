@@ -26,7 +26,24 @@ kern_entry:
     # 将刚才计算出的预设三级页表物理页号附加到 satp 中
     or      t0, t0, t1
     # 将算出的 t0(即新的MODE|页表基址物理页号) 覆盖到 satp 中
+    /* Keep the current PC mapped while enabling Sv39. */
+    slli    t2, t0, 20
+    srli    t2, t2, 8
+    ld      t4, 16(t2)
+    li      t3, 4088
+    add     t3, t2, t3
+    ld      t3, 0(t3)
+    sd      t3, 16(t2)
+    sfence.vma
     csrw    satp, t0
+    sfence.vma
+    lui     t3, %hi(.Llab6_high_entry)
+    addi    t3, t3, %lo(.Llab6_high_entry)
+    jr      t3
+
+.Llab6_high_entry:
+    /* Restore the low PTE from the high mapping. */
+    sd      t4, 16(t2)
     # 使用 sfence.vma 指令刷新 TLB
     sfence.vma
     # 从此，我们给内核搭建出了一个完美的虚拟内存空间！
